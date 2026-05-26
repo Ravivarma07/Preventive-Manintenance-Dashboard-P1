@@ -12,6 +12,21 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
     border = "rgba(216, 201, 140, 0.26)" if dark else "rgba(48, 64, 50, 0.15)"
     accent = "#d5a520"
     hero_image = f"url('{hero_image_uri}')" if hero_image_uri else "none"
+    page_background = (
+        "radial-gradient(circle at 12% 4%, rgba(222,210,110,.24), transparent 20%), "
+        "radial-gradient(circle at 84% 10%, rgba(61,117,87,.24), transparent 24%), "
+        "linear-gradient(135deg, #17231f, #202d28 48%, #343725)"
+        if dark
+        else "radial-gradient(circle at 12% 4%, rgba(213,165,32,.12), transparent 22%), "
+        "radial-gradient(circle at 84% 10%, rgba(72,132,98,.12), transparent 25%), "
+        "linear-gradient(135deg, #f8faf5, #eef3ec 48%, #f5f1e4)"
+    )
+    sidebar_bg = "rgba(21, 31, 28, .96)" if dark else "rgba(252, 253, 249, .98)"
+    chart_panel = (
+        "linear-gradient(145deg, rgba(33,45,41,.92), rgba(21,30,27,.94))"
+        if dark
+        else "linear-gradient(145deg, rgba(255,255,255,.97), rgba(246,248,242,.95))"
+    )
 
     return f"""
     <style>
@@ -25,25 +40,86 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
     }}
     .stApp {{
         background:
-            radial-gradient(circle at 12% 4%, rgba(222,210,110,.34), transparent 20%),
-            radial-gradient(circle at 84% 10%, rgba(61,117,87,.36), transparent 24%),
-            linear-gradient(135deg, rgba(7,33,18,.92), rgba(13,22,21,.94) 42%, rgba(79,83,30,.50)),
+            {page_background},
             repeating-linear-gradient(112deg, rgba(255,255,255,.055) 0 1px, transparent 1px 74px),
             var(--app-bg);
-        background-size: 180% 180%, auto, auto, auto, auto;
+        background-size: 180% 180%, auto, auto;
         animation: commandDrift 18s ease-in-out infinite;
         color: var(--text);
     }}
+    .block-container {{
+        max-width: 1440px;
+        padding-top: 1.25rem;
+        padding-bottom: 2rem;
+        padding-left: 2rem;
+        padding-right: 2rem;
+    }}
     [data-testid="stSidebar"] {{
-        background: rgba(5, 11, 22, .91);
+        background: {sidebar_bg};
         border-right: 1px solid var(--border);
         box-shadow: 18px 0 60px rgba(0,0,0,.25);
+    }}
+    [data-testid="stSidebar"] {{
+        color: #25352d;
+    }}
+    [data-testid="stSidebar"] h1,
+    [data-testid="stSidebar"] h2,
+    [data-testid="stSidebar"] h3,
+    [data-testid="stSidebar"] p,
+    [data-testid="stSidebar"] label,
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] {{
+        color: #25352d !important;
+    }}
+    [data-testid="stSidebar"] [data-baseweb="select"] > div,
+    [data-testid="stSidebar"] [data-baseweb="input"] > div,
+    [data-testid="stSidebar"] input,
+    [data-testid="stSidebar"] textarea,
+    [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] {{
+        background: #ffffff !important;
+        border-color: #dbe4dd !important;
+        color: #25352d !important;
+    }}
+    [data-testid="stSidebar"] [data-baseweb="select"] *,
+    [data-testid="stSidebar"] input,
+    [data-testid="stSidebar"] textarea,
+    [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] * {{
+        color: #25352d !important;
+    }}
+    [data-testid="stSidebar"] [data-baseweb="tag"] {{
+        background: #dcebdc !important;
+        border: 1px solid #c9d9ca;
+    }}
+    [data-testid="stSidebar"] [data-baseweb="tag"] * {{
+        color: #254b36 !important;
+    }}
+    [data-testid="stSidebar"] [data-testid="stFileUploaderFile"],
+    [data-testid="stSidebar"] [data-testid="stFileUploaderFile"] > div {{
+        background: #f3f7f1 !important;
+        color: #25352d !important;
+    }}
+    [data-testid="stSidebar"] svg {{
+        color: #547164 !important;
+        fill: currentColor;
+    }}
+    [data-testid="stSidebar"] button {{
+        background: #f7faf6 !important;
+        color: #25352d !important;
+        border-color: #d5e0d7 !important;
+    }}
+    [data-testid="stSidebar"] [data-testid="stExpander"] {{
+        background: #ffffff;
+        border: 1px solid #e2e8e1;
+        border-radius: 10px;
+        overflow: hidden;
+    }}
+    [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{
+        color: #62746a !important;
     }}
     .hero {{
         position: relative;
         overflow: hidden;
         padding: 0;
-        min-height: 340px;
+        min-height: 232px;
         border: 1px solid var(--border);
         background:
             linear-gradient(90deg, rgba(4,12,8,.32), rgba(4,13,8,.08) 46%, rgba(4,12,8,.18)),
@@ -51,8 +127,8 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
             {hero_image};
         background-size: cover;
         background-position: center;
-        border-radius: 22px;
-        box-shadow: 0 26px 90px rgba(0,0,0,.25), inset 0 1px 0 rgba(255,255,255,.14);
+        border-radius: 16px;
+        box-shadow: 0 18px 48px rgba(30,38,27,.17), inset 0 1px 0 rgba(255,255,255,.18);
         backdrop-filter: blur(22px);
         margin-bottom: 1rem;
     }}
@@ -77,25 +153,26 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
     }}
     .hero-content {{
         position: absolute;
-        left: 1.35rem;
-        bottom: 1.15rem;
+        left: 1.45rem;
+        bottom: 1.25rem;
         z-index: 4;
         max-width: 760px;
-        padding: .85rem 1rem;
+        padding: .75rem 1rem;
         border-left: 3px solid rgba(213,165,32,.95);
         background: linear-gradient(90deg, rgba(2,8,6,.58), rgba(2,8,6,.20), transparent);
         border-radius: 12px;
     }}
     .hero h1 {{
         margin: 0;
-        font-size: clamp(1.7rem, 3vw, 2.65rem);
+        color: #ffffff;
+        font-size: clamp(1.55rem, 2.4vw, 2.2rem);
         letter-spacing: 0;
         text-shadow: 0 4px 24px rgba(0,0,0,.65);
     }}
     .hero p {{
-        color: var(--muted);
+        color: #f0f4ee;
         margin: .35rem 0 0;
-        font-size: 1rem;
+        font-size: .93rem;
         text-shadow: 0 3px 14px rgba(0,0,0,.65);
     }}
     .turbine {{
@@ -107,14 +184,14 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
     .turbine-main {{
         right: 11.5%;
         top: 17%;
-        width: 114px;
-        height: 114px;
+        width: 82px;
+        height: 82px;
     }}
     .turbine-left {{
         left: 22%;
         top: 49%;
-        width: 88px;
-        height: 88px;
+        width: 58px;
+        height: 58px;
         opacity: .92;
     }}
     .rotor {{
@@ -141,8 +218,8 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
         position: absolute;
         left: 50%;
         top: 50%;
-        width: 18px;
-        height: 18px;
+        width: 13px;
+        height: 13px;
         transform: translate(-50%, -50%);
         border-radius: 50%;
         background: radial-gradient(circle at 35% 30%, #ffffff, #b7d7cf 55%, #5f7b76);
@@ -153,7 +230,7 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
         left: 50%;
         top: 52%;
         width: 5px;
-        height: 112px;
+        height: 74px;
         transform: translateX(-50%);
         background: linear-gradient(180deg, rgba(235,255,245,.88), rgba(101,130,105,.36));
         border-radius: 8px;
@@ -192,12 +269,12 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
         grid-template-columns: 1.25fr 1fr 1fr 1fr 1.15fr;
         align-items: stretch;
         overflow: hidden;
-        border-radius: 2px;
-        background: #cfe2e2;
-        border: 1px solid rgba(36, 52, 44, .30);
-        box-shadow: 0 18px 45px rgba(0,0,0,.22);
-        margin: .9rem 0 1rem;
-        min-height: 44px;
+        border-radius: 10px;
+        background: #ffffff;
+        border: 1px solid #e0e7df;
+        box-shadow: 0 8px 22px rgba(36, 52, 44, .07);
+        margin: .75rem 0 1rem;
+        min-height: 52px;
     }}
     .pm-strip-item {{
         position: relative;
@@ -206,7 +283,7 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
         justify-content: center;
         gap: .35rem;
         padding: .45rem .65rem;
-        color: #050505;
+        color: #24352e;
         font-size: .94rem;
         border-top: 3px solid transparent;
         white-space: nowrap;
@@ -345,11 +422,15 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
         border: 1px solid var(--border);
     }}
     .stPlotlyChart {{
-        border-radius: 16px;
-        border: 1px solid var(--border);
-        background: linear-gradient(145deg, rgba(25,33,31,.82), rgba(12,19,18,.88));
-        padding: .35rem;
-        box-shadow: 0 20px 56px rgba(0,0,0,.22);
+        border-radius: 14px;
+        border: 1px solid #e3e9e1;
+        background: {chart_panel};
+        padding: .25rem;
+        box-shadow: 0 8px 28px rgba(36,52,44,.07);
+    }}
+    h1, h2, h3 {{
+        color: #17251f;
+        letter-spacing: 0;
     }}
     .section-title {{
         margin: .4rem 0 .8rem;
@@ -380,6 +461,10 @@ def inject_css(theme: str = "Dark", hero_image_uri: str | None = None) -> str:
     @media (max-width: 900px) {{
         .kpi-3d {{ transform: none; }}
         .hero {{ padding: 1rem; }}
+        .block-container {{
+            padding-left: .85rem;
+            padding-right: .85rem;
+        }}
         .pm-strip {{
             grid-template-columns: 1fr;
         }}

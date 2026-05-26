@@ -142,6 +142,83 @@ def detect_relationships(dataframes: dict[str, pd.DataFrame]) -> dict[str, list[
     return {k: v for k, v in usage.items() if len(set(v)) > 1}
 
 
+def _dashboard_columns(column: str) -> bool:
+    name = normalize_column_name(column)
+    fixed = {
+        "Maintenance_ID",
+        "Eqipment_ID",
+        "Asset_Type",
+        "Location",
+        "Equipment_Name",
+        "Equipment_Type",
+        "Sub_Group",
+        "Quantity",
+        "UOM",
+        "Maint_Freq",
+        "Maint_Cycle",
+        "SDFlag",
+        "Plan_Date",
+        "Actual_Date(1)",
+    }
+    lowered = name.lower()
+    dynamic = any(token in lowered for token in ("actual", "status", "state", "complete", "closure", "progress", "percent"))
+    return name in fixed or dynamic
+
+
+def load_dashboard_model(path: str, modified_time: float, cache_dir: str) -> dict[str, Any]:
+    """Load only dashboard-required transaction data, with a disk cache."""
+    workbook_path = Path(path)
+    if not workbook_path.exists():
+        raise FileNotFoundError(f"Workbook not found: {workbook_path}")
+
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+    fingerprint = f"{workbook_path.stem}_{workbook_path.stat().st_size}_{int(modified_time)}"
+    parquet_path = cache_path / f"{fingerprint}.parquet"
+    meta_path = cache_path / f"{fingerprint}.txt"
+
+    if parquet_path.exists() and meta_path.exists():
+        fact_sheet = meta_path.read_text(encoding="utf-8").strip()
+        fact = pd.read_parquet(parquet_path)
+        LOGGER.info("Loaded dashboard cache: %s", parquet_path)
+        return {
+            "path": str(workbook_path),
+            "modified_time": modified_time,
+            "sheet_names": [fact_sheet],
+            "dataframes": {fact_sheet: fact},
+        }
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        excel = pd.ExcelFile(workbook_path, engine="openpyxl", engine_kwargs={"read_only": True, "data_only": True})
+    fact_sheet = next(
+        (
+            sheet
+            for sheet in excel.sheet_names
+            if "maintenancedata" in sheet.lower() or "filtered maintenance data" in sheet.lower()
+        ),
+        None,
+    )
+    if fact_sheet is None:
+        excel.close()
+        raise ValueError("Could not locate a maintenance activity data sheet.")
+
+    LOGGER.info("Fast loading dashboard sheet: %s / %s", workbook_path, fact_sheet)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        fact = pd.read_excel(excel, sheet_name=fact_sheet, usecols=_dashboard_columns)
+    excel.close()
+    fact = clean_dataframe(fact)
+    fact.to_parquet(parquet_path, index=False)
+    meta_path.write_text(fact_sheet, encoding="utf-8")
+    return {
+        "path": str(workbook_path),
+        "modified_time": modified_time,
+        "sheet_names": [fact_sheet],
+        "dataframes": {fact_sheet: fact},
+    }
+
+
 @st.cache_data(show_spinner=False)
 def load_workbook_model(path: str, modified_time: float | None = None) -> dict[str, Any]:
     workbook_path = Path(path)
@@ -157,41 +234,24 @@ def load_workbook_model(path: str, modified_time: float | None = None) -> dict[s
 
     for ws in wb.worksheets:
         header_row = detect_header_row(ws)
-        formulas: list[dict[str, str]] = []
-        formula_count = 0
-        for row in ws.iter_rows():
-            for cell in row:
-                if isinstance(cell.value, str) and cell.value.startswith("="):
-                    formula_count += 1
-                    if len(formulas) < 15:
-                        formulas.append(
-                            {
-                                "cell": cell.coordinate,
-                                "formula": cell.value[:200],
-                            }
-                        )
 
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
-                df = pd.read_excel(workbook_path, sheet_name=ws.title, header=header_row - 1)
+                df = pd.read_excel(workbook_path, sheet_name=ws.title, header=header_row - 1, engine="openpyxl")
             df = clean_dataframe(df)
         except Exception as exc:
             LOGGER.exception("Failed reading sheet %s", ws.title)
             df = pd.DataFrame({"Read Error": [str(exc)]})
 
         dataframes[ws.title] = df
-        profiles[ws.title] = profile_dataframe(ws.title, df, header_row, formula_count, formulas)
 
     wb.close()
-    relationships = detect_relationships(dataframes)
     return {
         "path": str(workbook_path),
         "modified_time": modified_time or workbook_path.stat().st_mtime,
         "sheet_names": list(dataframes.keys()),
         "dataframes": dataframes,
-        "profiles": profiles,
-        "relationships": relationships,
     }
 
 

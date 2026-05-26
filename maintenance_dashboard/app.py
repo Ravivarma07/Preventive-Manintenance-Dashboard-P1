@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -10,17 +11,22 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from utils.analytics import completion_status, detect_completion_columns, detect_planned_date_column
-from utils.data_loader import build_maintenance_model, load_workbook_model, pick_fact_sheet, setup_logging
+from utils.data_loader import build_maintenance_model, load_dashboard_model, pick_fact_sheet, setup_logging
 from utils.reporting import dataframe_to_csv_bytes, pdf_report_bytes, workbook_export_bytes
 from utils.styling import inject_css
 
+# Enable caching for expensive operations
+@st.cache_resource
+def get_workbook_model_cached(path: str, mtime: float):
+    """Load dashboard data from a persistent transaction-sheet cache."""
+    return load_dashboard_model(path, mtime, str(APP_DIR / ".cache"))
+
 APP_DIR = Path(__file__).resolve().parent
-DEFAULT_WORKBOOK = Path(
-    r"C:\Users\Ravi.varma\OneDrive - ArcelorMittal\Trinity - Solar\Application\PREVENTIVE MAINTENANCE\CY2026\PV - Plot 01\pdbSolapPV01-V2.xlsx"
-)
 LOCAL_WORKBOOK = APP_DIR / "pdbSolapPV01-V2.xlsx"
 FALLBACK_WORKBOOK = APP_DIR.parent / "maintenance_analytics_export.xlsx"
-PLOT_CONFIG = {"displaylogo": False, "responsive": True}
+UPLOAD_DIR = Path(tempfile.gettempdir()) / "preventive_maintenance_dashboard_uploads"
+PLOT_CONFIG = {"displaylogo": False, "displayModeBar": False, "responsive": True}
+GAUGE_CONFIG = {"displaylogo": False, "displayModeBar": False, "responsive": True}
 
 st.set_page_config(
     page_title="Preventive Maintenance Dashboard",
@@ -29,10 +35,10 @@ st.set_page_config(
 )
 setup_logging(APP_DIR / "logs" / "dashboard.log")
 
-
-def resolve_workbook_path(uploaded_file) -> Path:
+def resolve_workbook_path(uploaded_file) -> Path | None:
     if uploaded_file is not None:
-        uploaded_path = APP_DIR / uploaded_file.name
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        uploaded_path = UPLOAD_DIR / Path(uploaded_file.name).name
         uploaded_path.write_bytes(uploaded_file.getbuffer())
         return uploaded_path
     env_path = os.environ.get("DASHBOARD_WORKBOOK")
@@ -40,7 +46,7 @@ def resolve_workbook_path(uploaded_file) -> Path:
         return Path(env_path)
     if LOCAL_WORKBOOK.exists():
         return LOCAL_WORKBOOK
-    return DEFAULT_WORKBOOK
+    return None
 
 
 def chart_template(theme: str) -> str:
@@ -48,15 +54,17 @@ def chart_template(theme: str) -> str:
 
 
 def polish_chart(fig: go.Figure, theme: str, height: int = 360) -> go.Figure:
-    dark = theme == "Dark"
     fig.update_layout(
-        template=chart_template(theme),
+        template="plotly_white",
         height=height,
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#f8fafc" if dark else "#111827", family="Segoe UI, Arial"),
-        margin=dict(l=20, r=20, t=42, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        font=dict(color="#24352e", size=12, family="Segoe UI, Arial"),
+        title=dict(font=dict(color="#14211c", size=16), x=0.03, xanchor="left"),
+        margin=dict(l=28, r=18, t=48, b=28),
+        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1, font=dict(color="#35463e")),
+        xaxis=dict(showgrid=False, linecolor="#d9e0d8", tickfont=dict(color="#56685f")),
+        yaxis=dict(gridcolor="#e7ebe5", zeroline=False, tickfont=dict(color="#56685f"), title_font=dict(color="#56685f")),
     )
     return fig
 
@@ -68,35 +76,83 @@ def choose_actual_date_column(df: pd.DataFrame) -> str | None:
     return max(candidates, key=lambda col: pd.to_datetime(df[col], errors="coerce").notna().sum())
 
 
+def choose_actual_quantity_columns(df: pd.DataFrame) -> list[str]:
+    return [
+        col
+        for col in df.columns
+        if "actual" in col.lower() and any(token in col.lower() for token in ("qty", "quantity"))
+    ]
+
+
+def reconcile_completion_quantities(
+    view: pd.DataFrame, plan_dates: pd.Series
+) -> tuple[pd.Series, pd.Series]:
+    """Return attended and delayed-attended quantities from actual submissions."""
+    planned = view["Dashboard_Quantity"]
+    actual_quantity_cols = choose_actual_quantity_columns(view)
+    if not actual_quantity_cols:
+        completed = completion_status(view)
+        attended = planned.where(completed, 0)
+        actual_col = choose_actual_date_column(view)
+        if actual_col:
+            late = pd.to_datetime(view[actual_col], errors="coerce").gt(plan_dates)
+            delayed = attended.where(late, 0)
+        else:
+            delayed = pd.Series(0.0, index=view.index)
+        return attended, delayed
+
+    actual_parts = view[actual_quantity_cols].apply(pd.to_numeric, errors="coerce").fillna(0).clip(lower=0)
+    attended = actual_parts.sum(axis=1).clip(upper=planned)
+    delayed = pd.Series(0.0, index=view.index)
+    column_lookup = {col.lower(): col for col in view.columns}
+    for quantity_col in actual_quantity_cols:
+        paired_date = quantity_col.replace("_Sub_Qty", "_Date").replace("_Qty", "_Date")
+        date_col = column_lookup.get(paired_date.lower())
+        if not date_col:
+            continue
+        part_quantity = pd.to_numeric(view[quantity_col], errors="coerce").fillna(0).clip(lower=0)
+        is_late = pd.to_datetime(view[date_col], errors="coerce").gt(plan_dates)
+        delayed = delayed.add(part_quantity.where(is_late, 0), fill_value=0)
+    return attended, delayed.clip(upper=attended)
+
+
+@st.cache_data(ttl=3600)
 def add_activity_status(df: pd.DataFrame) -> tuple[pd.DataFrame, str | None, str | None]:
-    view = df.copy()
+    view = add_quantity_measure(df)
     plan_col = detect_planned_date_column(view)
     actual_col = choose_actual_date_column(view)
-    completed = completion_status(view)
 
     if plan_col:
         plan_dates = pd.to_datetime(view[plan_col], errors="coerce")
     else:
         plan_dates = pd.Series(pd.NaT, index=view.index)
 
-    if actual_col:
-        actual_dates = pd.to_datetime(view[actual_col], errors="coerce")
-    else:
-        actual_dates = pd.Series(pd.NaT, index=view.index)
+    completed_quantity, delayed_quantity = reconcile_completion_quantities(view, plan_dates)
+    remaining_quantity = (view["Dashboard_Quantity"] - completed_quantity).clip(lower=0)
+    attended = completed_quantity.gt(0)
+    completed = remaining_quantity.le(1e-9) & view["Dashboard_Quantity"].gt(0)
+    done_with_delay = delayed_quantity.gt(0)
+    overdue_open = remaining_quantity.gt(1e-9) & plan_dates.notna() & plan_dates.lt(
+        pd.Timestamp.today().normalize()
+    )
 
-    done_with_delay = completed & actual_dates.notna() & plan_dates.notna() & actual_dates.gt(plan_dates)
-    overdue_open = ~completed & plan_dates.notna() & plan_dates.lt(pd.Timestamp.today().normalize())
-
+    view["Completed_Quantity"] = completed_quantity
+    view["Remaining_Quantity"] = remaining_quantity
+    view["Done_With_Delay_Quantity"] = delayed_quantity
     view["Completed_Flag"] = completed
     view["Done_With_Delay"] = done_with_delay
     view["Overdue_Open"] = overdue_open
-    view["Remaining_Flag"] = ~completed
+    view["Remaining_Flag"] = remaining_quantity.gt(1e-9)
     view["Plan_Period"] = plan_dates.dt.to_period("M")
     view["Plan_Month"] = plan_dates.dt.strftime("%b %Y")
-    view["Status"] = np.where(completed, "Completed", "Remaining")
+    view["Status"] = np.select(
+        [completed, attended],
+        ["Completed", "Partially Attended"],
+        default="Remaining",
+    )
     view["Delay_Status"] = np.select(
-        [done_with_delay, completed, overdue_open],
-        ["Done with Delay", "Done On Time", "Open and Delayed"],
+        [done_with_delay, completed, attended, overdue_open],
+        ["Done with Delay", "Done On Time", "Partially Attended", "Open and Delayed"],
         default="Open and On Track",
     )
     return view, plan_col, actual_col
@@ -143,14 +199,22 @@ def image_data_uri(path: Path) -> str | None:
     return f"data:image/png;base64,{encoded}"
 
 
+@st.cache_data(ttl=3600)
 def build_monthly_summary(df: pd.DataFrame) -> pd.DataFrame:
     valid = df.dropna(subset=["Plan_Period"]).copy()
     if valid.empty:
         return pd.DataFrame()
     valid = add_quantity_measure(valid)
-    valid["_Completed_Quantity"] = np.where(valid["Completed_Flag"], valid["Dashboard_Quantity"], 0)
-    valid["_Delay_Quantity"] = np.where(valid["Done_With_Delay"], valid["Dashboard_Quantity"], 0)
-    valid["_Overdue_Quantity"] = np.where(valid["Overdue_Open"], valid["Dashboard_Quantity"], 0)
+    valid["_Completed_Quantity"] = valid.get(
+        "Completed_Quantity", valid["Dashboard_Quantity"].where(valid["Completed_Flag"], 0)
+    )
+    valid["_Delay_Quantity"] = valid.get(
+        "Done_With_Delay_Quantity", valid["_Completed_Quantity"].where(valid["Done_With_Delay"], 0)
+    )
+    valid["_Open_Quantity"] = valid.get(
+        "Remaining_Quantity", valid["Dashboard_Quantity"] - valid["_Completed_Quantity"]
+    ).clip(lower=0)
+    valid["_Overdue_Quantity"] = valid["_Open_Quantity"].where(valid["Overdue_Open"], 0)
     monthly = (
         valid.groupby("Plan_Period")
         .agg(
@@ -211,79 +275,172 @@ def top_summary_strip(metrics: dict[str, float]) -> None:
 
 
 def completion_gauge(value: float, month_label: str, theme: str) -> go.Figure:
+
     value = float(np.clip(value, 0, 100))
+    label_color = "#d9d9d9" if theme == "Dark" else "#34483e"
+
     segments = 12
-    active = int(np.ceil(value / 100 * segments))
-    theta = np.linspace(210, -30, segments)
-    palette = [
-        "#ff6b1a",
-        "#ff7b13",
-        "#ff9911",
-        "#ffc20f",
-        "#f6e21d",
-        "#d7f51f",
-        "#a8f51f",
-        "#70f21f",
-        "#36df28",
-        "#263234",
-        "#263234",
-        "#263234",
+    is_complete = value >= 100 - 1e-9
+    filled_segments = int(np.floor((value / 100) * segments)) if value else 0
+    if is_complete:
+        filled_segments = segments
+    elif value > 0:
+        filled_segments = max(1, min(segments - 1, filled_segments))
+    visible_value = value if is_complete else np.floor(value * 100) / 100
+    value_label = f"{visible_value:.2f}%" if 99 <= visible_value < 100 else f"{visible_value:.0f}%"
+
+    # Segment colors
+    active_colors = [
+        "#ff5f1f",
+        "#ff7b00",
+        "#ff9800",
+        "#ffc107",
+        "#d4ff00",
+        "#a8ff00",
+        "#76ff03",
+        "#32ff00",
+        "#00ff66",
+        "#00ff99",
     ]
-    colors = [palette[i] if i < active else "#252b2d" for i in range(segments)]
+
+    inactive_color = "rgba(80,90,100,0.35)"
+
+    threshold_values = np.linspace(100 / segments, 100, segments)
+    colors = [
+        active_colors[min(int(i / segments * len(active_colors)), len(active_colors) - 1)]
+        if i < filled_segments else inactive_color
+        for i, _threshold in enumerate(threshold_values)
+    ]
+
+    theta = np.linspace(210, -30, segments)
 
     fig = go.Figure()
+
+    # MAIN SEGMENTS
     fig.add_trace(
         go.Barpolar(
-            r=[0.45] * segments,
-            base=[0.72] * segments,
+            r=[0.38] * segments,
             theta=theta,
-            width=[15] * segments,
-            marker=dict(color=colors, line=dict(color="#080b08", width=3)),
+            width=[14] * segments,
+            base=[0.56] * segments,
+            marker=dict(
+                color=colors,
+                line=dict(
+                    color="rgba(0,0,0,0.85)",
+                    width=2
+                ),
+            ),
             opacity=1,
-            hovertemplate=f"{month_label}<br>Completion: {value:.0f}%<extra></extra>",
-            showlegend=False,
-        )
-    )
-    fig.add_trace(
-        go.Scatterpolar(
-            r=[0],
-            theta=[90],
-            mode="markers",
-            marker=dict(size=86, color="#050705", line=dict(color="#101810", width=4)),
             hoverinfo="skip",
             showlegend=False,
         )
     )
+
+    # GLOSS EFFECT
+    fig.add_trace(
+        go.Barpolar(
+            r=[0.05] * segments,
+            theta=theta,
+            width=[14] * segments,
+            base=[0.87] * segments,
+            marker=dict(
+                color="rgba(255,255,255,0.22)",
+                line=dict(color="rgba(255,255,255,0)", width=0),
+            ),
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+
+    # CENTER CIRCLE
+    fig.add_trace(
+        go.Scatterpolar(
+            r=[0],
+            theta=[0],
+            mode="markers",
+            marker=dict(
+                size=60,
+                color="#14201d",
+                line=dict(
+                    color="rgba(255,255,255,0.08)",
+                    width=3
+                ),
+            ),
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+
+    # ICON
     fig.add_annotation(
         x=0.5,
-        y=0.39,
-        text="<span style='color:#9dff25;font-size:36px'>⚡</span>",
+        y=0.47,
+        text="""
+        <span style='
+            font-size:25px;
+            background: linear-gradient(180deg,#ffd54f,#ff5722);
+            -webkit-background-clip:text;
+            -webkit-text-fill-color:transparent;
+        '>⚡</span>
+        """,
         showarrow=False,
     )
+
+    # PERCENT TEXT
     fig.add_annotation(
         x=0.5,
-        y=0.18,
-        text=f"<b>{value:.0f}%</b>",
+        y=0.19,
+        text=f"""
+        <span style='
+            font-size:25px;
+            font-weight:800;
+            color:#80ae2b;
+            text-shadow:0px 0px 10px rgba(128,174,43,0.38);
+        '>{value_label}</span>
+        """,
         showarrow=False,
-        font=dict(size=24, color="#a8f51f"),
     )
+
+    # MONTH TEXT
     fig.add_annotation(
         x=0.5,
-        y=0.06,
-        text=month_label,
+        y=0.055,
+        text=f"""
+        <span style='
+            font-size:12px;
+            color:{label_color};
+            font-weight:500;
+        '>{month_label}</span>
+        """,
         showarrow=False,
-        font=dict(size=13, color="#d7d6c7"),
     )
+
     fig.update_layout(
+        template=chart_template(theme),
+        height=278,
+        margin=dict(l=6, r=6, t=38, b=8),
+        paper_bgcolor="rgba(0,0,0,0)",
         polar=dict(
-            sector=[210, -30],
-            radialaxis=dict(visible=False, range=[0, 1.28]),
-            angularaxis=dict(visible=False),
+            domain=dict(x=[0.02, 0.98], y=[0.27, 1]),
             bgcolor="rgba(0,0,0,0)",
+            radialaxis=dict(
+                visible=False,
+                range=[0, 1.15]
+            ),
+            angularaxis=dict(
+                visible=False,
+                rotation=90,
+                direction="clockwise"
+            ),
         ),
-        title="Completion",
+        title=dict(
+            text="<b>Completion</b>",
+            x=0.03,
+            font=dict(size=17),
+        ),
     )
-    return polish_chart(fig, theme, 330)
+
+    return fig
 
 
 def status_bar(metrics: dict[str, float], theme: str) -> go.Figure:
@@ -310,7 +467,7 @@ def status_bar(metrics: dict[str, float], theme: str) -> go.Figure:
         )
     )
     fig.update_layout(title="Selected Month Quantity Status", yaxis_title="Quantity")
-    return polish_chart(fig, theme, 330)
+    return polish_chart(fig, theme, 268)
 
 
 def monthly_trend(monthly: pd.DataFrame, theme: str) -> go.Figure:
@@ -319,7 +476,7 @@ def monthly_trend(monthly: pd.DataFrame, theme: str) -> go.Figure:
     fig.add_trace(go.Bar(x=monthly["period"], y=monthly["Completed"], name="Done", marker_color="#2fa75e"))
     fig.add_trace(go.Scatter(x=monthly["period"], y=monthly["Remaining"], name="Pending", mode="lines+markers", line=dict(color="#c99a2e", width=4)))
     fig.update_layout(title="Month-wise Planned, Completed, and Remaining Quantity", barmode="group", yaxis_title="Quantity")
-    return polish_chart(fig, theme, 390)
+    return polish_chart(fig, theme, 320)
 
 
 def completion_trend(monthly: pd.DataFrame, theme: str) -> go.Figure:
@@ -327,7 +484,7 @@ def completion_trend(monthly: pd.DataFrame, theme: str) -> go.Figure:
     fig.add_trace(go.Scatter(x=monthly["period"], y=monthly["Completion %"], name="Completion %", mode="lines+markers", line=dict(color="#d5a520", width=4)))
     fig.add_trace(go.Scatter(x=monthly["period"], y=monthly["Delay Done %"], name="Done.Delay %", mode="lines+markers", line=dict(color="#8e2727", width=3)))
     fig.update_layout(title="Completion and Delayed Completion Trend", yaxis=dict(ticksuffix="%", range=[0, 100]))
-    return polish_chart(fig, theme, 390)
+    return polish_chart(fig, theme, 320)
 
 
 def filter_dataframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -362,6 +519,7 @@ def activity_group_columns(month_df: pd.DataFrame) -> list[str]:
     return ["Status"]
 
 
+@st.cache_data(ttl=3600)
 def build_activity_summary(month_df: pd.DataFrame) -> pd.DataFrame:
     if month_df.empty:
         return pd.DataFrame(columns=["Activity", "UOM", "Planned Quantity", "Completed Quantity", "Pending Quantity"])
@@ -370,12 +528,20 @@ def build_activity_summary(month_df: pd.DataFrame) -> pd.DataFrame:
     group_cols = activity_group_columns(work)
     work["_Activity"] = work[group_cols].fillna("Unspecified").astype(str).agg(" - ".join, axis=1)
     planned = work.groupby("_Activity")["Dashboard_Quantity"].sum()
-    completed = work[work["Completed_Flag"]].groupby("_Activity")["Dashboard_Quantity"].sum()
-    delayed = work[work["Done_With_Delay"]].groupby("_Activity")["Dashboard_Quantity"].sum()
+    completed_measure = work.get(
+        "Completed_Quantity", work["Dashboard_Quantity"].where(work["Completed_Flag"], 0)
+    )
+    delayed_measure = work.get(
+        "Done_With_Delay_Quantity", completed_measure.where(work["Done_With_Delay"], 0)
+    )
+    work["_Completed_Quantity"] = completed_measure
+    work["_Delay_Quantity"] = delayed_measure
+    completed = work.groupby("_Activity")["_Completed_Quantity"].sum()
+    delayed = work.groupby("_Activity")["_Delay_Quantity"].sum()
 
     summary = planned.rename("Planned Quantity").reset_index().rename(columns={"_Activity": "Activity"})
     summary["Completed Quantity"] = summary["Activity"].map(completed).fillna(0)
-    summary["Pending Quantity"] = summary["Planned Quantity"] - summary["Completed Quantity"]
+    summary["Pending Quantity"] = (summary["Planned Quantity"] - summary["Completed Quantity"]).clip(lower=0)
     summary["Done with Delay Quantity"] = summary["Activity"].map(delayed).fillna(0)
     summary["Completion %"] = np.where(
         summary["Planned Quantity"] > 0,
@@ -427,7 +593,7 @@ def render_activity_summary(month_df: pd.DataFrame) -> pd.DataFrame:
                 "Completion %": "{:.1f}%",
             }
         ),
-        use_container_width=True,
+        width="stretch",
         height=430,
     )
 
@@ -465,10 +631,11 @@ def render_report_downloads(activity_summary: pd.DataFrame, monthly: pd.DataFram
 def main() -> None:
     with st.sidebar:
         st.title("Preventive Maintenance")
-        theme = st.radio("Theme", ["Dark", "Light"], horizontal=True)
+        theme = "Light"
+        st.caption("Portfolio controls")
         uploaded = st.file_uploader("Workbook", type=["xlsx", "xlsm", "xls"])
         if st.button("Refresh workbook"):
-            load_workbook_model.clear()
+            get_workbook_model_cached.clear()
 
     hero_uri = image_data_uri(APP_DIR / "assets" / "renewable_background.png")
     st.markdown(inject_css(theme, hero_uri), unsafe_allow_html=True)
@@ -494,17 +661,21 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
+    workbook_path = resolve_workbook_path(uploaded)
+    if workbook_path is None:
+        st.info("Upload a preventive maintenance workbook from the sidebar to open the dashboard.")
+        st.stop()
+
     try:
-        workbook_path = resolve_workbook_path(uploaded)
         try:
-            model = load_workbook_model(str(workbook_path), workbook_path.stat().st_mtime)
+            model = get_workbook_model_cached(str(workbook_path), workbook_path.stat().st_mtime)
         except PermissionError:
             if FALLBACK_WORKBOOK.exists() and workbook_path != FALLBACK_WORKBOOK:
                 st.warning(
                     "The original workbook is currently locked by Excel/OneDrive, so the dashboard is using the latest local analytics export. "
                     "Close the workbook or upload it from the sidebar to use the source file directly."
                 )
-                model = load_workbook_model(str(FALLBACK_WORKBOOK), FALLBACK_WORKBOOK.stat().st_mtime)
+                model = get_workbook_model_cached(str(FALLBACK_WORKBOOK), FALLBACK_WORKBOOK.stat().st_mtime)
             else:
                 raise
         fact_sheet = pick_fact_sheet(model["dataframes"])
@@ -531,22 +702,22 @@ def main() -> None:
 
     top_summary_strip(metrics)
 
-    left, right = st.columns([1, 1])
+    left, right = st.columns([0.72, 1.28])
     with left:
         st.plotly_chart(
             completion_gauge(metrics["Completion %"], selected_label, theme),
-            use_container_width=True,
-            config=PLOT_CONFIG,
+            width="stretch",
+            config=GAUGE_CONFIG,
             key=f"completion_gauge_{selected_label}_{metrics['Completion %']:.2f}",
         )
     with right:
-        st.plotly_chart(status_bar(metrics, theme), use_container_width=True, config=PLOT_CONFIG)
+        st.plotly_chart(status_bar(metrics, theme), width="stretch", config=PLOT_CONFIG)
 
     trend_left, trend_right = st.columns(2)
     with trend_left:
-        st.plotly_chart(monthly_trend(monthly, theme), use_container_width=True, config=PLOT_CONFIG)
+        st.plotly_chart(monthly_trend(monthly, theme), width="stretch", config=PLOT_CONFIG)
     with trend_right:
-        st.plotly_chart(completion_trend(monthly, theme), use_container_width=True, config=PLOT_CONFIG)
+        st.plotly_chart(completion_trend(monthly, theme), width="stretch", config=PLOT_CONFIG)
 
     activity_summary = render_activity_summary(month_df)
     render_report_downloads(activity_summary, monthly, metrics, selected_label)

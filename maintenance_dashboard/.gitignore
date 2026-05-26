@@ -1,0 +1,15 @@
+# Data workbooks are operational inputs and must not be published with the app.
+*.xlsx
+*.xls
+*.xlsm
+
+# Local runtime output.
+.cache/
+__pycache__/
+*.py[cod]
+logs/*.log
+logs/*.out.log
+logs/*.err.log
+
+# Streamlit secrets must be configured in the hosting platform.
+.streamlit/secrets.toml
